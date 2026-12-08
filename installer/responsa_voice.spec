@@ -60,6 +60,7 @@ hiddenimports = [
     "intent_router",
     "overlay",
     "responsa_controller",
+    "updater",
     "voice_pipeline",
     "src",
     "src.fallback_llm",

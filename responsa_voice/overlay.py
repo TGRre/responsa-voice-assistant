@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import queue
 import sys
+import threading
+import webbrowser
 from typing import Callable, Optional
 
 try:
@@ -48,7 +50,10 @@ _COMMAND_HE: dict[str, str] = {
     "enter": "אישור",
     "up": "למעלה",
     "down": "למטה",
+    "forward": "קדימה",
+    "backward": "אחורה",
     "close": "סגור",
+    "close_all": "סגור הכל",
 }
 
 _BG = "#1e1e2e"
@@ -104,7 +109,11 @@ class OverlayHUD:
         self._hint_label: Optional["tk.Label"] = None
         self._raw_label: Optional["tk.Label"] = None
         self._fixed_label: Optional["tk.Label"] = None
+        self._header: Optional["tk.Frame"] = None
+        self._update_btn: Optional["tk.Label"] = None
+        self._available_update = None
         self._settings_win: Optional["tk.Toplevel"] = None
+        self._update_win: Optional["tk.Toplevel"] = None
 
     # --- בנייה ---
 
@@ -126,6 +135,7 @@ class OverlayHUD:
         # שורת כותרת: סטטוס + כפתורי הגדרות וסגירה
         header = tk.Frame(frame, bg=_BG)
         header.pack(fill="x")
+        self._header = header
         self._status_label = tk.Label(
             header, text="ממתין", fg=STATES["idle"][1], bg=_BG,
             font=(_FONT, 10, "bold"), anchor="e",
@@ -145,6 +155,12 @@ class OverlayHUD:
         )
         settings_btn.pack(side="left")
         settings_btn.bind("<Button-1>", lambda e: self._open_settings())
+
+        self._update_btn = tk.Label(
+            header, text="⬆ עדכון", fg="#a6e3a1", bg=_SURFACE,
+            font=(_FONT, 8, "bold"), cursor="hand2", padx=6, pady=1,
+        )
+        self._update_btn.bind("<Button-1>", lambda e: self._open_update_from_badge())
 
         hint_text = f"PTT: {self._hotkey_hint.upper()}" if self._hotkey_hint else ""
         self._hint_label = tk.Label(
@@ -175,6 +191,7 @@ class OverlayHUD:
 
         self._place()
         root.after(100, self._tick)
+        root.after(4000, self._check_updates_silently)
 
     def _place(self) -> None:
         assert self._root is not None
@@ -465,6 +482,58 @@ class OverlayHUD:
 
         prov_combo.bind("<<ComboboxSelected>>", _on_provider_change)
 
+        # מפריד — עדכונים
+        tk.Frame(container, bg=_SURFACE, height=1).pack(fill="x", pady=12)
+        row_upd = tk.Frame(container, bg=_BG)
+        row_upd.pack(fill="x", pady=2)
+        _lbl(row_upd, f"גרסה מותקנת: v{APP_VERSION}", fg=_RAW_COLOR).pack(side="right")
+
+        upd_status_var = tk.StringVar(value="")
+        upd_status_lbl = _lbl(container, "", fg=_RAW_COLOR)
+        upd_status_lbl.config(textvariable=upd_status_var)
+
+        def _manual_check_update() -> None:
+            upd_btn.config(state="disabled", text="בודק…")
+            upd_status_var.set("בודק עדכונים מול GitHub…")
+            upd_status_lbl.pack(fill="x", pady=(4, 0))
+
+            def _worker() -> None:
+                from updater import UpdateError, check_for_update
+                try:
+                    info = check_for_update()
+                except UpdateError as exc:
+                    err_msg = str(exc)
+                    if win.winfo_exists():
+                        win.after(0, lambda: (
+                            upd_btn.config(state="normal", text="בדוק עדכונים"),
+                            upd_status_var.set(err_msg),
+                        ))
+                    return
+
+                def _done() -> None:
+                    if win.winfo_exists():
+                        upd_btn.config(state="normal", text="בדוק עדכונים")
+                    if info is None:
+                        if win.winfo_exists():
+                            upd_status_var.set(f"האפליקציה מעודכנת (v{APP_VERSION}).")
+                    else:
+                        if win.winfo_exists():
+                            upd_status_var.set(f"נמצאה גרסה חדשה: v{info.version}")
+                        self._show_update_badge(info)
+                        self._show_update_dialog(info)
+
+                if self._root is not None:
+                    self._root.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        upd_btn = tk.Button(
+            row_upd, text="בדוק עדכונים", command=_manual_check_update,
+            bg=_SURFACE, fg=_ACCENT, relief="flat", padx=10, pady=3,
+            font=(_FONT, 9, "bold"), cursor="hand2",
+        )
+        upd_btn.pack(side="left")
+
         # כפתורי שמירה / ביטול
         btns = tk.Frame(container, bg=_BG)
         btns.pack(fill="x", pady=(14, 0))
@@ -511,6 +580,175 @@ class OverlayHUD:
         ).pack(side="right")
         tk.Button(
             btns, text="ביטול", command=win.destroy,
+            bg=_SURFACE, fg=_CORRECTED_COLOR, relief="flat", padx=14, pady=5,
+            font=(_FONT, 10), cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+        win.update_idletasks()
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        ww = win.winfo_reqwidth()
+        wh = win.winfo_reqheight()
+        win.geometry(f"+{(sw - ww) // 2}+{(sh - wh) // 2}")
+        win.focus_force()
+
+    # --- עדכונים אוטומטיים (GitHub Releases) ---
+
+    def _check_updates_silently(self) -> None:
+        """בדיקת עדכונים שקטה ברקע בהפעלה — לא מציגה שגיאה אם אין אינטרנט."""
+        def _worker() -> None:
+            try:
+                from updater import check_for_update
+                info = check_for_update()
+                if info is not None and self._root is not None:
+                    self._root.after(0, lambda: self._show_update_badge(info))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_update_badge(self, info) -> None:
+        self._available_update = info
+        if self._update_btn is not None and not self._update_btn.winfo_ismapped():
+            self._update_btn.config(text=f"⬆ v{info.version}")
+            self._update_btn.pack(side="left", padx=(4, 2))
+
+    def _open_update_from_badge(self) -> None:
+        if self._available_update is not None:
+            self._show_update_dialog(self._available_update)
+
+    def _show_update_dialog(self, info) -> None:
+        if self._root is None:
+            return
+        if self._update_win is not None and self._update_win.winfo_exists():
+            self._update_win.lift()
+            self._update_win.focus_force()
+            return
+
+        from app_settings import APP_DISPLAY_NAME, APP_VERSION
+        from updater import UpdateError, download_installer, launch_installer
+
+        win = tk.Toplevel(self._root)
+        self._update_win = win
+        win.title(f"עדכון זמין — {APP_DISPLAY_NAME}")
+        win.configure(bg=_BG)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+
+        container = tk.Frame(win, bg=_BG, padx=18, pady=14)
+        container.pack(fill="both", expand=True)
+
+        tk.Label(
+            container,
+            text=f"גרסה חדשה זמינה: v{info.version}",
+            bg=_BG, fg="#a6e3a1", font=(_FONT, 12, "bold"),
+            anchor="e", justify="right",
+        ).pack(fill="x")
+        tk.Label(
+            container,
+            text=f"הגרסה המותקנת כעת: v{APP_VERSION}  •  ההגדרות ומודל השפה יישמרו.",
+            bg=_BG, fg=_RAW_COLOR, font=(_FONT, 9),
+            anchor="e", justify="right",
+        ).pack(fill="x", pady=(2, 10))
+
+        notes_text = info.notes or "שיפורים ותיקוני באגים."
+        notes_box = tk.Text(
+            container, height=7, width=48, bg=_SURFACE, fg=_CORRECTED_COLOR,
+            relief="flat", font=(_FONT, 9), wrap="word", padx=8, pady=6,
+        )
+        notes_box.insert("1.0", notes_text)
+        notes_box.config(state="disabled")
+        notes_box.pack(fill="x", pady=(0, 10))
+
+        progress_var = tk.DoubleVar(value=0.0)
+        progress_bar = ttk.Progressbar(
+            container, variable=progress_var, maximum=100.0, length=340, mode="determinate"
+        )
+        status_var = tk.StringVar(value="")
+        status_lbl = tk.Label(
+            container, textvariable=status_var, bg=_BG, fg=_RAW_COLOR,
+            font=(_FONT, 9), anchor="e", justify="right",
+        )
+
+        cancel_dl = threading.Event()
+
+        def _on_cancel() -> None:
+            cancel_dl.set()
+            if win.winfo_exists():
+                win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _on_cancel)
+
+        btns = tk.Frame(container, bg=_BG)
+        btns.pack(fill="x", pady=(8, 0))
+
+        def _start_update() -> None:
+            if not info.installer_url:
+                webbrowser.open(info.release_url)
+                win.destroy()
+                return
+
+            update_btn.config(state="disabled", text="מוריד…")
+            progress_bar.pack(fill="x", pady=(0, 4))
+            status_lbl.pack(fill="x", pady=(0, 6))
+            status_var.set("מתחיל הורדה…")
+
+            def _on_progress(done: int, total: int) -> None:
+                if not win.winfo_exists():
+                    return
+                if total > 0:
+                    pct = min(100.0, done * 100.0 / total)
+                    mb_done = done / (1024 * 1024)
+                    mb_total = total / (1024 * 1024)
+                    win.after(0, lambda p=pct, d=mb_done, t=mb_total: (
+                        progress_var.set(p),
+                        status_var.set(f"מוריד עדכון… {p:.0f}% ({d:.1f} / {t:.1f} MB)"),
+                    ))
+                else:
+                    mb_done = done / (1024 * 1024)
+                    win.after(0, lambda d=mb_done: status_var.set(f"מוריד עדכון… {d:.1f} MB"))
+
+            def _worker() -> None:
+                try:
+                    inst_path = download_installer(
+                        info, on_progress=_on_progress, cancel_event=cancel_dl
+                    )
+                except UpdateError as exc:
+                    msg = str(exc)
+                    if win.winfo_exists():
+                        win.after(0, lambda: (
+                            update_btn.config(state="normal", text="נסה שוב"),
+                            status_var.set(msg),
+                        ))
+                    return
+
+                def _install() -> None:
+                    if win.winfo_exists():
+                        status_var.set("מפעיל מתקין — האפליקציה תופעל מחדש אוטומטית…")
+                    try:
+                        launch_installer(inst_path, silent=True)
+                    except Exception as exc:
+                        if win.winfo_exists():
+                            messagebox.showerror("שגיאה", f"לא ניתן להפעיל את המתקין:\n{exc}", parent=win)
+                            update_btn.config(state="normal", text="הורד ועדכן עכשיו")
+                        return
+                    self._close()
+
+                if self._root is not None:
+                    self._root.after(0, _install)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn_label = "הורד ועדכן עכשיו" if info.installer_url else "פתח דף הורדה"
+        update_btn = tk.Button(
+            btns, text=btn_label, command=_start_update,
+            bg="#a6e3a1", fg="#11111b", relief="flat", padx=16, pady=5,
+            font=(_FONT, 10, "bold"), cursor="hand2",
+        )
+        update_btn.pack(side="right")
+
+        tk.Button(
+            btns, text="אחר כך", command=_on_cancel,
             bg=_SURFACE, fg=_CORRECTED_COLOR, relief="flat", padx=14, pady=5,
             font=(_FONT, 10), cursor="hand2",
         ).pack(side="right", padx=(0, 8))

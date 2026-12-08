@@ -5,7 +5,7 @@
     powershell -ExecutionPolicy Bypass -File installer\build_installer.ps1
 #>
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [string]$PythonExe = ""
 )
 

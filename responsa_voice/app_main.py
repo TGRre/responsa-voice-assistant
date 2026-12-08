@@ -56,16 +56,35 @@ def _run_self_check() -> int:
 
     res = resolve_with_engine("פתח מסכת ברכות דף ב עמוד א")
     assert res.status == "OK" and res.command == "open" and res.payload, f"Engine failed: {res}"
+    for parshan_phrase, expected_payload in (
+        ("רש\"י", "רשי ברכות דף ב עמוד א"),
+        ("תוספות", "תוספות ברכות דף ב עמוד א"),
+        ("פתח ריטב\"א", "ריטבא ברכות דף ב עמוד א"),
+    ):
+        pr = resolve_with_engine(parshan_phrase)
+        assert pr.status == "OK" and pr.command == "open" and pr.payload == expected_payload, (
+            f"Contextual parshan failed for {parshan_phrase!r}: {pr}"
+        )
+    for phrase, expected_cmd in (
+        ("קדימה", "forward"),
+        ("אחורה", "backward"),
+        ("סגור הכל", "close_all"),
+        ("סגור", "close"),
+        ("מצא שלום", "find"),
+    ):
+        r = resolve_with_engine(phrase)
+        assert r.status == "OK" and r.command == expected_cmd, f"Failed for {phrase!r}: {r}"
     prompt = get_whisper_prompt()
     assert prompt, "Empty whisper prompt"
     assert len(BOOKS) > 100, f"Book catalog too small: {len(BOOKS)}"
 
-    # אימות ייבוא תלויות קריטיות של קול ושמע
+    # אימות ייבוא תלויות קריטיות של קול ושמע + עדכונים
     import faster_whisper  # noqa: F401
     import keyboard  # noqa: F401
     import pyperclip  # noqa: F401
     import rapidfuzz  # noqa: F401
     import sounddevice  # noqa: F401
+    import updater  # noqa: F401
     import webrtcvad  # noqa: F401
 
     print(

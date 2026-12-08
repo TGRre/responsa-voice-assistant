@@ -18,7 +18,7 @@ from typing import Optional
 
 APP_NAME = "ResponsaVoice"
 APP_DISPLAY_NAME = 'עוזר קולי לפרויקט השו"ת'
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 PROVIDER_PRESETS: dict[str, tuple[str, str]] = {
     "groq": ("https://api.groq.com/openai/v1", "qwen/qwen3-32b"),
@@ -101,13 +101,13 @@ def load_settings(path: Optional[Path] = None) -> UserSettings:
     """טוען הגדרות משתמש מ-JSON; ממלא ברירות מחדל חסרות."""
     settings_path = path or get_settings_path()
     data: dict = {}
-    if settings_path.is_file():
-        try:
+    try:
+        if settings_path.is_file():
             raw = json.loads(settings_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 data = raw
-        except (OSError, ValueError):
-            data = {}
+    except (OSError, ValueError):
+        data = {}
 
     defaults = UserSettings()
     exe_path = str(data.get("responsa_exe_path") or "").strip()

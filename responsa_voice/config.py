@@ -40,7 +40,7 @@ ERROR_DISMISS_BUTTONS: list[str] = [
 ]
 
 # ============================================================
-# 2. פקודות קוליות — 7 פקודות בלבד
+# 2. פקודות קוליות — 10 פקודות
 # ============================================================
 # כל פקודה: דפוסי regex + מילות הפעלה + רצף מקשים + משוב קולי.
 # "PASTE" ברצף = הדבקת ה-payload מה-clipboard.
@@ -61,9 +61,10 @@ VOICE_COMMANDS: dict[str, dict] = {
     "find": {
         "patterns": [
             r"(?:ת)?מצ(?:א|אי)(?:\s+לי)?(?:\s+את)?(?:\s+(.+))?",
+            r"(?:ל|ת)?חפש(?:י)?(?:\s+לי)?(?:\s+את)?(?:\s+(.+))?",
         ],
         "triggers": ["מצא"],
-        "key_sequence": ["ctrl+f", "PASTE", "enter"],
+        "key_sequence": ["ctrl+f", "wait:0.15", "PASTE", "wait:0.05", "enter"],
         "has_payload": True,
         "feedback": "מחפש",
     },
@@ -113,6 +114,49 @@ VOICE_COMMANDS: dict[str, dict] = {
         "has_payload": False,
         "feedback": "למטה",
     },
+    "forward": {
+        "patterns": [
+            r"קדימ(?:ה|א)",
+            r"(?:לך|עבור|תמשיך|התקדם|תתקדם)\s+קדימ(?:ה|א)",
+        ],
+        "triggers": ["קדימה"],
+        "key_sequence": ["shift+="],
+        "has_payload": False,
+        "feedback": "קדימה",
+    },
+    "backward": {
+        "patterns": [
+            r"אחורה",
+            r"אחורנית",
+            r"(?:חזור|תחזור|לך|עבור)\s+אחורה",
+        ],
+        "triggers": ["אחורנית"],
+        "key_sequence": ["-"],
+        "has_payload": False,
+        "feedback": "אחורה",
+    },
+    "close_all": {
+        "patterns": [
+            r"(?:א|ל|ת)?סגור(?:י)?(?:\s+(?:לי|נא))?\s+(?:את\s+)?(?:הכל|הכול|כל\s+החלונות)",
+            r"סגירת\s+(?:הכל|הכול|כל\s+החלונות)",
+            r"סוגר\s+(?:את\s+)?(?:הכל|הכול|כל\s+החלונות)",
+        ],
+        "triggers": ["סגור"],
+        "key_sequence": [
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w", "wait:0.5",
+            "ctrl+w",
+        ],
+        "has_payload": False,
+        "feedback": "סוגר הכל",
+    },
     "close": {
         "patterns": [
             r"(?:א|ל|ת)?סגור(?:י)?(?:\s+(?:לי|נא))?(?:\s+(?:את\s+)?ה?(?:חלון|חלונות)(?:\s+שלי)?)?(?:\s+עכשיו)?",
@@ -133,8 +177,8 @@ VOICE_COMMANDS: dict[str, dict] = {
 # ============================================================
 
 COMMAND_TERMS_PROMPT: str = (
-    "פקודות קוליות נפוצות: פתח, מצא, תמצא, הבא, הבאה, עוד, תוצאה, "
-    "enter, אישור, אוקיי, בסדר, למעלה, למטה. "
+    "פקודות קוליות נפוצות: פתח, מצא, תמצא, חפש, הבא, הבאה, עוד, תוצאה, "
+    "קדימה, אחורה, סגור, סגור הכל, enter, אישור, אוקיי, בסדר, למעלה, למטה. "
 )
 
 TORAH_TERMS_PROMPT: str = (
@@ -276,7 +320,7 @@ def get_whisper_initial_prompt() -> str:
 # ============================================================
 
 def _validate_config() -> None:
-    assert isinstance(VOICE_COMMANDS, dict) and len(VOICE_COMMANDS) == 7
+    assert isinstance(VOICE_COMMANDS, dict) and len(VOICE_COMMANDS) == 10
     for name, cmd in VOICE_COMMANDS.items():
         assert "patterns" in cmd and cmd["patterns"], f"{name}: missing patterns"
         assert "triggers" in cmd and cmd["triggers"], f"{name}: missing triggers"

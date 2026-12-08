@@ -7,8 +7,8 @@
 - Speaker            — הקראת טקסט (Windows SAPI, offline)
 - VoicePipeline      — לולאת PTT: הקלטה → STT → ניתוב → משוב קולי
 
-הפעלה (PTT): Ctrl+Alt+V — לחיצה מתחילה הקלטה, לחיצה שוב מבטלת,
-סיום אוטומטי אחרי 1.5 שניות של שקט (מקסימום 30 שניות).
+הפעלה (PTT): Space (ברירת מחדל) — לחיצה מתחילה הקלטה, לחיצה נוספת עוצרת ומתמללת מיד,
+או סיום אוטומטי אחרי 1.5 שניות של שקט (מקסימום 30 שניות).
 """
 
 from __future__ import annotations
@@ -76,13 +76,15 @@ class MicrophoneRecorder:
     def record_utterance(
         self,
         cancel_event: Optional[threading.Event] = None,
+        stop_event: Optional[threading.Event] = None,
         timeout: float = 30.0,
     ) -> Optional[np.ndarray]:
         """
         מקליט ביטוי דיבור אחד.
 
         Args:
-            cancel_event: event לביטול ההקלטה מבחוץ.
+            cancel_event: event לביטול ההקלטה מבחוץ (ללא תמלול).
+            stop_event: event לעצירת ההקלטה והחזרת השמע שהוקלט לתמלול מיידי.
             timeout: זמן מקסימלי להמתנה לתחילת דיבור (שניות).
 
         Returns:
@@ -96,9 +98,11 @@ class MicrophoneRecorder:
 
         pre_buffer: list[bytes] = []
         speech_frames: list[bytes] = []
+        all_frames: list[bytes] = []
         voiced_count = 0
         unvoiced_count = 0
         in_speech = False
+        manual_stop = False
         start_time = time.time()
 
         def _callback(indata, frames, time_info, status):
@@ -118,6 +122,20 @@ class MicrophoneRecorder:
                     print("[INFO] ההקלטה בוטלה")
                     return None
 
+                if stop_event is not None and stop_event.is_set():
+                    manual_stop = True
+                    print("[INFO] ההאזנה הופסקה בלחיצה — מתחיל תמלול")
+                    while True:
+                        try:
+                            tail = audio_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if len(tail) >= self._frame_size * 2:
+                            all_frames.append(tail)
+                            if in_speech:
+                                speech_frames.append(tail)
+                    break
+
                 # פג זמן המתנה לתחילת דיבור
                 if not in_speech and (time.time() - start_time) > timeout:
                     print("[INFO] פג זמן ההמתנה לדיבור")
@@ -129,13 +147,14 @@ class MicrophoneRecorder:
                     break
 
                 try:
-                    frame = audio_queue.get(timeout=0.1)
+                    frame = audio_queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
 
                 if len(frame) < self._frame_size * 2:
                     continue
 
+                all_frames.append(frame)
                 is_voiced = vad.is_speech(frame, self._sample_rate)
 
                 if not in_speech:
@@ -161,6 +180,13 @@ class MicrophoneRecorder:
 
                     if unvoiced_count >= self._silence_frames:
                         break
+
+        if manual_stop:
+            frames_to_use = speech_frames if (in_speech and speech_frames) else all_frames
+            if not frames_to_use:
+                return None
+            raw = b"".join(frames_to_use)
+            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
         if not in_speech or len(speech_frames) < self._padding_frames:
             return None
@@ -473,6 +499,9 @@ class VoicePipeline:
 
         self._record_event = threading.Event()
         self._cancel_event = threading.Event()
+        self._stop_listen_event = threading.Event()
+        self._is_listening = threading.Event()
+        self._last_hotkey_ts: float = 0.0
         self._running = threading.Event()
         self._ready_event = threading.Event()
         self._hotkey_lock = threading.Lock()
@@ -498,7 +527,7 @@ class VoicePipeline:
             keyboard.add_hotkey(target, self._on_hotkey, suppress=False)
             self._hotkey_registered = True
             print(f"[PIPELINE] פועל — PTT: {target.upper()}")
-            print("[PIPELINE] לחץ את ה-hotkey כדי לדבר, לחץ שוב כדי לבטל")
+            print("[PIPELINE] לחץ את ה-hotkey כדי לדבר, לחץ שוב כדי לעצור ולתמלל")
 
     def update_hotkey(self, new_hotkey: str) -> None:
         """מעדכן את מקש ה-PTT בזמן ריצה."""
@@ -525,6 +554,7 @@ class VoicePipeline:
         """עוצר את ה-pipeline."""
         self._running.clear()
         self._cancel_event.set()
+        self._stop_listen_event.set()
         self._record_event.set()
 
         try:
@@ -563,13 +593,19 @@ class VoicePipeline:
 
     def _on_hotkey(self) -> None:
         """callback של hotkey — רק מפעיל Event-ים (thread-safe)."""
-        if self._record_event.is_set() and not self._cancel_event.is_set():
-            # הקלטה פעילה → ביטול
-            self._cancel_event.set()
-            print("[PTT] ביטול הקלטה")
-        else:
+        now = time.monotonic()
+        if now - self._last_hotkey_ts < 0.25:
+            return
+        self._last_hotkey_ts = now
+
+        if self._is_listening.is_set() and not self._stop_listen_event.is_set():
+            # הקלטה פעילה → סיום האזנה ותחילת תמלול מיידית
+            self._stop_listen_event.set()
+            print("[PTT] עוצר האזנה ומתמלל...")
+        elif not self._record_event.is_set():
             # לא מקליטים → התחלה
             self._cancel_event.clear()
+            self._stop_listen_event.clear()
             self._record_event.set()
             print("[PTT] מתחיל הקלטה...")
 
@@ -616,10 +652,19 @@ class VoicePipeline:
 
                 # מקליט
                 print("[PIPELINE] מקליט...")
+                self._stop_listen_event.clear()
+                self._is_listening.set()
                 self._emit_status("listening")
-                audio = self._recorder.record_utterance(cancel_event=self._cancel_event)
-                self._record_event.clear()
-                self._cancel_event.clear()
+                try:
+                    audio = self._recorder.record_utterance(
+                        cancel_event=self._cancel_event,
+                        stop_event=self._stop_listen_event,
+                    )
+                finally:
+                    self._is_listening.clear()
+                    self._record_event.clear()
+                    self._stop_listen_event.clear()
+                    self._cancel_event.clear()
 
                 if audio is None:
                     print("[PIPELINE] לא זוהה דיבור")

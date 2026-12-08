@@ -11,6 +11,7 @@ responsa_controller.py — מנוע שליטה בתוכנת פרויקט השו"
 
 from __future__ import annotations
 
+import ctypes
 import re
 import sys
 import time
@@ -247,20 +248,111 @@ class ResponsaController:
 
     # --- שליחת מקשים ---
 
-    def _send_key(self, key: str) -> bool:
-        """שולח מקש או צירוף מקשים (keyboard.press_and_release)."""
-        if not keyboard:
-            print("[ERROR] keyboard לא מותקן")
-            return False
+    _MODIFIER_VKS: dict[str, int] = {
+        "ctrl": win32con.VK_CONTROL,
+        "control": win32con.VK_CONTROL,
+        "shift": win32con.VK_SHIFT,
+        "alt": win32con.VK_MENU,
+    }
+
+    _SPECIAL_VKS: dict[str, tuple[int, bool]] = {
+        "enter": (win32con.VK_RETURN, False),
+        "return": (win32con.VK_RETURN, False),
+        "esc": (win32con.VK_ESCAPE, False),
+        "escape": (win32con.VK_ESCAPE, False),
+        "space": (win32con.VK_SPACE, False),
+        "tab": (win32con.VK_TAB, False),
+        "backspace": (win32con.VK_BACK, False),
+        "up": (win32con.VK_UP, True),
+        "down": (win32con.VK_DOWN, True),
+        "left": (win32con.VK_LEFT, True),
+        "right": (win32con.VK_RIGHT, True),
+        "pageup": (win32con.VK_PRIOR, True),
+        "pagedown": (win32con.VK_NEXT, True),
+        "home": (win32con.VK_HOME, True),
+        "end": (win32con.VK_END, True),
+        "delete": (win32con.VK_DELETE, True),
+        "=": (0xBB, False),       # VK_OEM_PLUS (=/+ key on main keyboard)
+        "equal": (0xBB, False),
+        "plus": (0xBB, False),
+        "-": (0xBD, False),       # VK_OEM_MINUS (-/_ key on main keyboard)
+        "minus": (0xBD, False),
+        "f1": (win32con.VK_F1, False),
+        "f2": (win32con.VK_F2, False),
+        "f3": (win32con.VK_F3, False),
+        "f4": (win32con.VK_F4, False),
+        "f5": (win32con.VK_F5, False),
+        "f6": (win32con.VK_F6, False),
+        "f7": (win32con.VK_F7, False),
+        "f8": (win32con.VK_F8, False),
+        "f9": (win32con.VK_F9, False),
+        "f10": (win32con.VK_F10, False),
+        "f11": (win32con.VK_F11, False),
+        "f12": (win32con.VK_F12, False),
+    }
+
+    @classmethod
+    def _resolve_vk(cls, token: str) -> Optional[tuple[int, bool]]:
+        """ממפה שם מקש לקוד וירטואלי מדויק (בלתי תלוי בפריסת מקלדת עברית/אנגלית)."""
+        t = token.strip().lower()
+        if not t:
+            return None
+        if t in cls._MODIFIER_VKS:
+            return (cls._MODIFIER_VKS[t], False)
+        if t in cls._SPECIAL_VKS:
+            return cls._SPECIAL_VKS[t]
+        if len(t) == 1 and ("a" <= t <= "z" or "0" <= t <= "9"):
+            return (ord(t.upper()), False)
+        return None
+
+    @staticmethod
+    def _vk_event(vk: int, *, extended: bool = False, key_up: bool = False) -> None:
+        """שולח אירוע מקלדת Win32 עם scan code אמיתי (ללא VK_LAUNCH_APP2 בטעות)."""
+        scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0) & 0xFF
+        flags = 0
+        if extended:
+            flags |= win32con.KEYEVENTF_EXTENDEDKEY
+        if key_up:
+            flags |= win32con.KEYEVENTF_KEYUP
+        win32api.keybd_event(vk, scan, flags, 0)
+
+    def _send_key(self, key: str, *, delay: bool = True) -> bool:
+        """
+        שולח מקש או צירוף מקשים ישירות דרך Win32 Virtual-Key codes.
+
+        מונע את הבאג בספריית keyboard שבו 'f' בפריסה עברית ממופה ל-scan code
+        0xE021 (VK_LAUNCH_APP2 = מחשבון Windows) במקום Ctrl+F.
+        """
         try:
-            keyboard.press_and_release(key)
-            time.sleep(AUTOMATION_CONFIG.action_delay)
+            parts = [p.strip() for p in key.split("+") if p.strip()]
+            resolved: list[tuple[int, bool]] = []
+            for p in parts:
+                vk_info = self._resolve_vk(p)
+                if vk_info is None:
+                    resolved = []
+                    break
+                resolved.append(vk_info)
+
+            if resolved:
+                for vk, ext in resolved:
+                    self._vk_event(vk, extended=ext, key_up=False)
+                time.sleep(0.025)
+                for vk, ext in reversed(resolved):
+                    self._vk_event(vk, extended=ext, key_up=True)
+            elif keyboard:
+                keyboard.press_and_release(key)
+            else:
+                print(f"[ERROR] מקש לא נתמך: '{key}'")
+                return False
+
+            if delay:
+                time.sleep(AUTOMATION_CONFIG.action_delay)
             return True
         except Exception as e:
             print(f"[ERROR] שגיאת מקש '{key}': {e}")
             return False
 
-    def _paste_text(self, text: str) -> bool:
+    def _paste_text(self, text: str, *, delay: bool = True) -> bool:
         """העתקה ל-clipboard + הדבקה (בטוח לטקסט עברי)."""
         if not pyperclip:
             print("[ERROR] pyperclip לא מותקן")
@@ -268,7 +360,7 @@ class ResponsaController:
         try:
             pyperclip.copy(text)
             time.sleep(AUTOMATION_CONFIG.clipboard_settle_time)
-            return self._send_key("ctrl+v")
+            return self._send_key("ctrl+v", delay=delay)
         except Exception as e:
             print(f"[ERROR] שגיאת הדבקה: {e}")
             return False
@@ -280,7 +372,7 @@ class ResponsaController:
         מבצע פקודה קולית: מוודא פוקוס, שולח רצף מקשים.
 
         Args:
-            command: שם הפקודה (open, find, next, enter, up, down)
+            command: שם הפקודה (open, find, next, enter, up, down, forward, backward, close, close_all)
             payload: טקסט להדבקה (ל-open ו-find בלבד)
 
         Returns:
@@ -294,15 +386,19 @@ class ResponsaController:
         if not self.ensure_active_and_clean(cleanup=(command == "open")):
             return False
 
+        steps = cmd["key_sequence"]
         try:
-            for step in cmd["key_sequence"]:
+            for idx, step in enumerate(steps):
+                next_is_wait = (
+                    idx + 1 < len(steps) and steps[idx + 1].startswith("wait:")
+                )
                 if step == "PASTE":
-                    if not self._paste_text(payload):
+                    if not self._paste_text(payload, delay=not next_is_wait):
                         return False
                 elif step.startswith("wait:"):
                     time.sleep(float(step.split(":", 1)[1]))
                 else:
-                    if not self._send_key(step):
+                    if not self._send_key(step, delay=not next_is_wait):
                         return False
 
             print(f"[CMD] {command}" + (f" '{payload}'" if payload else ""))
@@ -320,8 +416,7 @@ class ResponsaController:
         print("[EMERGENCY] איפוס חירום...")
         try:
             for _ in range(5):
-                if keyboard:
-                    keyboard.press_and_release("escape")
+                self._send_key("escape", delay=False)
                 time.sleep(0.15)
 
             self._dismiss_error_dialogs()
