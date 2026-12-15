@@ -50,6 +50,11 @@ def get_log_path() -> Path:
     return get_appdata_dir(create=True) / "app.log"
 
 
+def get_mistakes_log_path() -> Path:
+    """קובץ יומן הפקודות שלא הובנו (ללמידה ושיפור Whisper בעתיד)."""
+    return get_appdata_dir(create=True) / "whisper_mistakes.md"
+
+
 def get_resource_path(*parts: str) -> Path:
     """נתיב למשאב ארוז — עובד הן בפיתוח והן ב-PyInstaller (sys._MEIPASS)."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):

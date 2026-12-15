@@ -32,6 +32,10 @@ from config import (
     get_whisper_initial_prompt,
 )
 from engine_bridge import resolve_with_engine, warm_up as warm_up_engine
+from mistake_logger import WhisperMistakeLogger
+
+STARTUP_LOADING_MSG = "מכין את כל הדברים..."
+NOT_UNDERSTOOD_MSG = "לא הובן, אמור שנית"
 
 
 # ============================================================
@@ -617,15 +621,15 @@ class VoicePipeline:
         self._emit_status(
             "loading",
             {
-                "text": "טוען מודל זיהוי דיבור…",
-                "corrected": "הפעלה ראשונה מורידה מודל (~1.5GB)",
+                "text": "",
+                "corrected": "הפעלה ראשונה עשויה לקחת כדקה",
             },
         )
         try:
             self._warm_up()
         except Exception as e:
             print(f"[WARMUP] שגיאה בטעינה מוקדמת: {e}")
-            self._emit_status("error", {"text": "שגיאה בטעינת המודל", "corrected": str(e)[:120]})
+            self._emit_status("error", {"text": "שגיאה בהכנת המערכת", "corrected": str(e)[:120]})
         finally:
             self._ready_event.set()
         if self._running.is_set():
@@ -677,8 +681,8 @@ class VoicePipeline:
                 text = self._stt.transcribe(audio)
                 if not text:
                     print("[PIPELINE] לא הצלחתי לזהות טקסט")
-                    self._emit_status("error", {"text": ""})
-                    self._speak("לא הובן")
+                    self._emit_status("error", {"text": "", "corrected": NOT_UNDERSTOOD_MSG})
+                    self._speak(NOT_UNDERSTOOD_MSG)
                     continue
 
                 print(f"[PIPELINE] זוהה: {text}")
@@ -689,7 +693,7 @@ class VoicePipeline:
                 if feedback:
                     self._speak(feedback)
                 else:
-                    self._speak("לא הובן")
+                    self._speak(NOT_UNDERSTOOD_MSG)
                 self._emit_status("idle", {"text": text})
         finally:
             pythoncom.CoUninitialize()
@@ -786,6 +790,136 @@ def _cmd_check_voices() -> int:
     return 1
 
 
+_DETERMINISTIC_ERRORS = (
+    "INVALID_RANGE",
+    "INVALID_COMBINATION",
+    "AMBIGUOUS_SECTION",
+)
+
+
+def build_transcript_handler(
+    controller,
+    *,
+    emit_status: Optional[Callable[[str, Optional[dict]], None]] = None,
+    mistake_logger: Optional[WhisperMistakeLogger] = None,
+    resolve_engine_fn=resolve_with_engine,
+    resolve_fallback_fn=None,
+) -> Callable[[str], Optional[str]]:
+    """בונה callback לעיבוד טקסט מתומלל, כולל תיעוד שגיאות זיהוי ללמידה עתידית."""
+    from config import VOICE_COMMANDS
+
+    if resolve_fallback_fn is None:
+        from ai_verifier import resolve as resolve_fallback_fn
+
+    def _emit(state: str, data: Optional[dict] = None) -> None:
+        if emit_status is not None:
+            emit_status(state, data or {})
+
+    def _on_transcript(text: str) -> Optional[str]:
+        print(f"[DEBUG] raw whisper text: {text!r}")
+        # נסה קודם את המנוע החדש (בלי גרש/גרשיים)
+        try:
+            r = resolve_engine_fn(text)
+            print(
+                f"[DEBUG] engine result: status={r.status!r} "
+                f"cmd={r.command!r} payload={r.payload!r}"
+            )
+        except Exception as e:
+            print(f"[ENGINE] שגיאה במנוע החדש: {e}")
+            import traceback
+            traceback.print_exc()
+            r = None
+
+        # שגיאות דטרמיניסטיות: לא מפעילים fallback LLM ולא מדביקים לשו"ת — מחזירים משוב TTS ישירות
+        if r is not None and r.status in _DETERMINISTIC_ERRORS:
+            feedback_msg = r.tts_feedback or "פקודה לא תקינה"
+            print(f"[הבנה] שגיאה ({r.status}): '{text}' → {feedback_msg}")
+            if mistake_logger is not None:
+                mistake_logger.record_followup(
+                    text,
+                    command="",
+                    payload=feedback_msg,
+                    source=getattr(r, "source", "engine"),
+                    status=r.status,
+                )
+            _emit("error", {"text": text, "corrected": feedback_msg})
+            return feedback_msg
+
+        # רק ב-NEEDS_FALLBACK (או קריסה) ננסה את ה-LLM הוותיק — עם אימות מקומי חובה
+        if r is None or (
+            r.command is None and getattr(r, "status", "NEEDS_FALLBACK") == "NEEDS_FALLBACK"
+        ):
+            try:
+                r_old = resolve_fallback_fn(text)
+                if r_old is not None and r_old.command is not None:
+                    if r_old.command == "open" and r_old.payload:
+                        recheck = resolve_engine_fn(f"פתח {r_old.payload}")
+                        if recheck.status in _DETERMINISTIC_ERRORS:
+                            feedback_msg = recheck.tts_feedback or "פקודה לא תקינה"
+                            print(f"[הבנה] אימות חסם fallback ({recheck.status}): {feedback_msg}")
+                            if mistake_logger is not None:
+                                mistake_logger.record_followup(
+                                    text,
+                                    command="",
+                                    payload=feedback_msg,
+                                    source=getattr(recheck, "source", "engine"),
+                                    status=recheck.status,
+                                )
+                            _emit("error", {"text": text, "corrected": feedback_msg})
+                            return feedback_msg
+                        if recheck.status == "OK" and recheck.command is not None:
+                            r = recheck
+                        else:
+                            r = r_old
+                    else:
+                        r = r_old
+            except Exception:
+                pass
+
+        if r is None or r.command is None:
+            print(f"[הבנה] לא זיהיתי פקודה: '{text}'")
+            if mistake_logger is not None:
+                mistake_logger.record_ununderstood(text)
+            _emit("error", {"text": text, "corrected": NOT_UNDERSTOOD_MSG})
+            return None  # "לא הובן, אמור שנית" ייאמר אוטומטית
+
+        # ניקוי כל תווי גרש/גרשיים מה-payload כהגנת עומק (השו"ת לא מזהה אותם)
+        payload = (
+            r.payload.replace('"', "")
+            .replace("'", "")
+            .replace("\u05f4", "")
+            .replace("\u05f3", "")
+            .replace("\u2019", "")
+        )
+
+        if mistake_logger is not None:
+            mistake_logger.record_followup(
+                text,
+                command=r.command,
+                payload=payload,
+                source=getattr(r, "source", ""),
+                status="OK",
+            )
+
+        print(
+            f"[הבנה] '{text}' → {r.command}"
+            + (f" | '{payload}'" if payload else "")
+            + f"  [{r.source}]"
+        )
+        if r.command == "open" and not getattr(r, "book_ok", True):
+            print(f"[אזהרה] שם הספר לא מוכר בקטלוג: '{payload}'")
+        _emit("executing",
+              {"text": text, "command": r.command, "payload": payload})
+        ok = controller.execute_command(r.command, payload)
+        feedback = getattr(r, "tts_feedback", "") or VOICE_COMMANDS[r.command]["feedback"]
+        if not ok:
+            _emit("error", {"text": text, "command": r.command,
+                            "payload": payload, "corrected": "הפעולה נכשלה"})
+        return feedback if ok else "הפעולה נכשלה"
+
+    return _on_transcript
+
+
 def main() -> int:
     import argparse
 
@@ -835,8 +969,6 @@ def main() -> int:
         return 1
 
     if args.execute:
-        from ai_verifier import resolve
-        from config import VOICE_COMMANDS
         from responsa_controller import create_controller
 
         controller = create_controller()
@@ -857,86 +989,12 @@ def main() -> int:
             if hud_q is not None:
                 hud_q.put((state, data or {}))
 
-        _DETERMINISTIC_ERRORS = (
-            "INVALID_RANGE",
-            "INVALID_COMBINATION",
-            "AMBIGUOUS_SECTION",
+        mistake_logger = WhisperMistakeLogger()
+        _on_transcript = build_transcript_handler(
+            controller,
+            emit_status=_emit,
+            mistake_logger=mistake_logger,
         )
-
-        def _on_transcript(text: str) -> Optional[str]:
-            print(f"[DEBUG] raw whisper text: {text!r}")
-            # נסה קודם את המנוע החדש (בלי גרש/גרשיים)
-            try:
-                r = resolve_with_engine(text)
-                print(
-                    f"[DEBUG] engine result: status={r.status!r} "
-                    f"cmd={r.command!r} payload={r.payload!r}"
-                )
-            except Exception as e:
-                print(f"[ENGINE] שגיאה במנוע החדש: {e}")
-                import traceback
-                traceback.print_exc()
-                r = None
-
-            # שגיאות דטרמיניסטיות: לא מפעילים fallback LLM ולא מדביקים לשו"ת — מחזירים משוב TTS ישירות
-            if r is not None and r.status in _DETERMINISTIC_ERRORS:
-                feedback_msg = r.tts_feedback or "פקודה לא תקינה"
-                print(f"[הבנה] שגיאה ({r.status}): '{text}' → {feedback_msg}")
-                _emit("error", {"text": text, "corrected": feedback_msg})
-                return feedback_msg
-
-            # רק ב-NEEDS_FALLBACK (או קריסה) ננסה את ה-LLM הוותיק — עם אימות מקומי חובה
-            if r is None or (
-                r.command is None and getattr(r, "status", "NEEDS_FALLBACK") == "NEEDS_FALLBACK"
-            ):
-                try:
-                    r_old = resolve(text)
-                    if r_old is not None and r_old.command is not None:
-                        if r_old.command == "open" and r_old.payload:
-                            recheck = resolve_with_engine(f"פתח {r_old.payload}")
-                            if recheck.status in _DETERMINISTIC_ERRORS:
-                                feedback_msg = recheck.tts_feedback or "פקודה לא תקינה"
-                                print(f"[הבנה] אימות חסם fallback ({recheck.status}): {feedback_msg}")
-                                _emit("error", {"text": text, "corrected": feedback_msg})
-                                return feedback_msg
-                            if recheck.status == "OK" and recheck.command is not None:
-                                r = recheck
-                            else:
-                                r = r_old
-                        else:
-                            r = r_old
-                except Exception:
-                    pass
-
-            if r is None or r.command is None:
-                print(f"[הבנה] לא זיהיתי פקודה: '{text}'")
-                _emit("error", {"text": text, "corrected": "לא הובן"})
-                return None  # "לא הובן" ייאמר אוטומטית
-
-            # ניקוי כל תווי גרש/גרשיים מה-payload כהגנת עומק (השו"ת לא מזהה אותם)
-            payload = (
-                r.payload.replace('"', "")
-                .replace("'", "")
-                .replace("\u05f4", "")
-                .replace("\u05f3", "")
-                .replace("\u2019", "")
-            )
-
-            print(
-                f"[הבנה] '{text}' → {r.command}"
-                + (f" | '{payload}'" if payload else "")
-                + f"  [{r.source}]"
-            )
-            if r.command == "open" and not getattr(r, "book_ok", True):
-                print(f"[אזהרה] שם הספר לא מוכר בקטלוג: '{payload}'")
-            _emit("executing",
-                  {"text": text, "command": r.command, "payload": payload})
-            ok = controller.execute_command(r.command, payload)
-            feedback = getattr(r, "tts_feedback", "") or VOICE_COMMANDS[r.command]["feedback"]
-            if not ok:
-                _emit("error", {"text": text, "command": r.command,
-                                "payload": payload, "corrected": "הפעולה נכשלה"})
-            return feedback if ok else "הפעולה נכשלה"
 
         from app_settings import apply_settings, load_settings
 
@@ -979,6 +1037,7 @@ def main() -> int:
             print("\n[PIPELINE] נעצר על ידי המשתמש")
         finally:
             pipeline.stop()
+            mistake_logger.flush_pending()
         return 0
 
     parser.print_help()

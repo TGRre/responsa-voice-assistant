@@ -15,6 +15,7 @@ overlay.py — HUD צף (always-on-top) לעוזר הקולי של פרויקט 
 
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import threading
@@ -34,7 +35,7 @@ except Exception:  # pragma: no cover - סביבה בלי tkinter
 
 # מצב → (תווית בעברית, צבע)
 STATES: dict[str, tuple[str, str]] = {
-    "loading": ("טוען מודל…", "#89dceb"),
+    "loading": ("מכין את כל הדברים...", "#89dceb"),
     "idle": ("ממתין", "#6c7086"),
     "listening": ("מקליט…", "#a6e3a1"),
     "transcribing": ("מתמלל…", "#f9e2af"),
@@ -533,6 +534,28 @@ class OverlayHUD:
             font=(_FONT, 9, "bold"), cursor="hand2",
         )
         upd_btn.pack(side="left")
+
+        def _open_mistakes_log() -> None:
+            from mistake_logger import WhisperMistakeLogger
+
+            try:
+                doc_path = WhisperMistakeLogger().ensure_document()
+                if hasattr(os, "startfile"):
+                    os.startfile(str(doc_path))
+                else:
+                    webbrowser.open(doc_path.as_uri())
+            except Exception as exc:
+                messagebox.showerror(
+                    "שגיאה",
+                    f"לא ניתן לפתוח את יומן שגיאות הזיהוי:\n{exc}",
+                    parent=win,
+                )
+
+        tk.Button(
+            row_upd, text="יומן שגיאות זיהוי", command=_open_mistakes_log,
+            bg=_SURFACE, fg=_CORRECTED_COLOR, relief="flat", padx=10, pady=3,
+            font=(_FONT, 9), cursor="hand2",
+        ).pack(side="left", padx=(6, 0))
 
         # כפתורי שמירה / ביטול
         btns = tk.Frame(container, bg=_BG)

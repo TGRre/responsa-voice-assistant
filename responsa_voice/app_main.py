@@ -81,6 +81,7 @@ def _run_self_check() -> int:
     # אימות ייבוא תלויות קריטיות של קול ושמע + עדכונים
     import faster_whisper  # noqa: F401
     import keyboard  # noqa: F401
+    import mistake_logger  # noqa: F401
     import pyperclip  # noqa: F401
     import rapidfuzz  # noqa: F401
     import sounddevice  # noqa: F401

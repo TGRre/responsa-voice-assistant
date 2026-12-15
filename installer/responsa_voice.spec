@@ -58,6 +58,7 @@ hiddenimports = [
     "config",
     "engine_bridge",
     "intent_router",
+    "mistake_logger",
     "overlay",
     "responsa_controller",
     "updater",
