@@ -96,6 +96,7 @@ class OverlayHUD:
         corner: str = "top-right",
         on_close: Optional[Callable[[], None]] = None,
         on_settings_saved: Optional[Callable[[object], None]] = None,
+        on_capture_state: Optional[Callable[[bool], None]] = None,
         hotkey_hint: str = "",
     ):
         if not _TK_AVAILABLE:
@@ -104,6 +105,7 @@ class OverlayHUD:
         self._corner = corner
         self._on_close = on_close
         self._on_settings_saved = on_settings_saved
+        self._on_capture_state = on_capture_state
         self._hotkey_hint = hotkey_hint
         self._root: Optional["tk.Tk"] = None
         self._status_label: Optional["tk.Label"] = None
@@ -344,16 +346,166 @@ class OverlayHUD:
 
         _lbl(container, "הגדרות כלליות", bold=True, fg=_ACCENT).pack(fill="x", pady=(0, 6))
 
-        # מקש PTT
+        # מקש PTT (בחירה מרשימה או קליטה בלחיצה על המקש הרצוי)
+        from hotkey_capture import HotkeyCaptureSession, validate_hotkey
+
         row_ptt = tk.Frame(container, bg=_BG)
         row_ptt.pack(fill="x", pady=4)
         _lbl(row_ptt, ":מקש דיבור (PTT)").pack(side="right", padx=(8, 0))
+        ptt_presets = ["space", "ctrl+alt+v", "f9", "alt+v", "right ctrl", "caps lock"]
+        if cur.ptt_hotkey and cur.ptt_hotkey not in ptt_presets:
+            ptt_presets.insert(0, cur.ptt_hotkey)
         ptt_var = tk.StringVar(value=cur.ptt_hotkey)
         ptt_combo = ttk.Combobox(
-            row_ptt, textvariable=ptt_var, width=22,
-            values=("space", "ctrl+alt+v", "f9", "alt+v"),
+            row_ptt, textvariable=ptt_var, width=18,
+            values=tuple(ptt_presets),
         )
         ptt_combo.pack(side="left")
+
+        capture_state: dict[str, object] = {
+            "active": False,
+            "hook": None,
+            "session": None,
+            "timer_id": None,
+        }
+        ptt_hint_var = tk.StringVar(value="")
+        ptt_hint_lbl = tk.Label(
+            container, textvariable=ptt_hint_var, bg=_BG, fg=_RAW_COLOR,
+            font=(_FONT, 8), anchor="e", justify="right",
+        )
+
+        def _notify_capture(active: bool) -> None:
+            if self._on_capture_state is not None:
+                try:
+                    self._on_capture_state(active)
+                except Exception:
+                    pass
+
+        def _stop_capture(*, status_text: Optional[str] = None, status_color: str = _RAW_COLOR) -> None:
+            timer_id = capture_state.get("timer_id")
+            if timer_id is not None and win.winfo_exists():
+                try:
+                    win.after_cancel(timer_id)  # type: ignore[arg-type]
+                except Exception:
+                    pass
+            capture_state["timer_id"] = None
+
+            hook = capture_state.get("hook")
+            if hook is not None:
+                try:
+                    import keyboard
+                    keyboard.unhook(hook)
+                except Exception:
+                    pass
+            capture_state["hook"] = None
+            capture_state["session"] = None
+
+            was_active = bool(capture_state.get("active"))
+            capture_state["active"] = False
+            if was_active:
+                _notify_capture(False)
+
+            if win.winfo_exists():
+                tap_btn.config(text="הקש מקש…", bg=_SURFACE, fg=_ACCENT)
+                if status_text is not None:
+                    ptt_hint_var.set(status_text)
+                    ptt_hint_lbl.config(fg=status_color)
+                    if status_text and not ptt_hint_lbl.winfo_ismapped():
+                        ptt_hint_lbl.pack(fill="x", after=row_ptt, pady=(0, 2))
+                    elif not status_text and ptt_hint_lbl.winfo_ismapped():
+                        ptt_hint_lbl.pack_forget()
+
+        def _start_capture() -> None:
+            if capture_state.get("active"):
+                _stop_capture(status_text="קליטת מקש בוטלה.", status_color=_RAW_COLOR)
+                return
+
+            try:
+                import keyboard
+            except Exception as exc:
+                messagebox.showerror(
+                    "שגיאה", f"לא ניתן להפעיל קליטת מקש:\n{exc}", parent=win
+                )
+                return
+
+            session = HotkeyCaptureSession()
+            capture_state["active"] = True
+            capture_state["session"] = session
+            _notify_capture(True)
+
+            tap_btn.config(text="מקשיב…", bg="#a6e3a1", fg="#11111b")
+            ptt_hint_var.set("הקש על המקש או צירוף המקשים הרצוי (Esc לביטול)…")
+            ptt_hint_lbl.config(fg="#a6e3a1")
+            if not ptt_hint_lbl.winfo_ismapped():
+                ptt_hint_lbl.pack(fill="x", after=row_ptt, pady=(0, 2))
+
+            def _on_key_event(ev) -> bool:
+                if not capture_state.get("active"):
+                    return True
+                status, value = session.handle_event(
+                    getattr(ev, "event_type", ""),
+                    getattr(ev, "name", "") or "",
+                    scan_code=getattr(ev, "scan_code", None),
+                    is_keypad=bool(getattr(ev, "is_keypad", False)),
+                )
+                if status == "pending":
+                    if win.winfo_exists():
+                        win.after(0, lambda v=value: ptt_hint_var.set(f"מקליט מקש: {v.upper()} (Esc לביטול)"))
+                elif status == "captured":
+                    def _apply_captured(hk: str = value) -> None:
+                        ok, norm_or_err = validate_hotkey(hk)
+                        if not ok:
+                            _stop_capture(status_text=norm_or_err, status_color="#f38ba8")
+                            return
+                        ptt_var.set(norm_or_err)
+                        vals = list(ptt_combo["values"])
+                        if norm_or_err not in vals:
+                            vals.insert(0, norm_or_err)
+                            ptt_combo["values"] = tuple(vals)
+                        _stop_capture(
+                            status_text=f"נקלט מקש: {norm_or_err.upper()} — לחץ 'שמור' להחלה",
+                            status_color="#a6e3a1",
+                        )
+
+                    if win.winfo_exists():
+                        win.after(0, _apply_captured)
+                    else:
+                        _stop_capture()
+                elif status == "cancelled":
+                    if win.winfo_exists():
+                        win.after(0, lambda: _stop_capture(status_text="קליטת מקש בוטלה.", status_color=_RAW_COLOR))
+                    else:
+                        _stop_capture()
+                return False  # אל תעביר את הלחיצה לחלונות אחרים בזמן הקליטה
+
+            try:
+                hook = keyboard.hook(_on_key_event, suppress=True)
+                capture_state["hook"] = hook
+            except Exception as exc:
+                _stop_capture(status_text=f"שגיאה בקליטת מקש: {exc}", status_color="#f38ba8")
+                return
+
+            # מנגנון בטיחות: ביטול אוטומטי אחרי 15 שניות אם לא נלחץ כלום
+            capture_state["timer_id"] = win.after(
+                15000,
+                lambda: _stop_capture(
+                    status_text="פג זמן ההמתנה לקליטת מקש.", status_color=_RAW_COLOR
+                ) if capture_state.get("active") else None,
+            )
+
+        tap_btn = tk.Button(
+            row_ptt, text="הקש מקש…", command=_start_capture,
+            bg=_SURFACE, fg=_ACCENT, relief="flat", padx=8, pady=2,
+            font=(_FONT, 9, "bold"), cursor="hand2",
+        )
+        tap_btn.pack(side="left", padx=(6, 0))
+
+        def _close_settings() -> None:
+            _stop_capture()
+            if win.winfo_exists():
+                win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _close_settings)
 
         # מיקום HUD
         row_corner = tk.Frame(container, bg=_BG)
@@ -562,7 +714,13 @@ class OverlayHUD:
         btns.pack(fill="x", pady=(14, 0))
 
         def _save() -> None:
+            _stop_capture()
             new_hotkey = ptt_var.get().strip() or "space"
+            ok_hk, hk_result = validate_hotkey(new_hotkey)
+            if not ok_hk:
+                messagebox.showerror("מקש קיצור לא תקין", hk_result, parent=win)
+                return
+            new_hotkey = hk_result
             new_corner = _CORNER_BY_LABEL.get(corner_var.get(), "top-right")
             new_prov = _PROVIDER_BY_LABEL.get(prov_var.get(), "groq")
             updated = UserSettings(
@@ -594,7 +752,7 @@ class OverlayHUD:
                 except Exception as e:
                     messagebox.showwarning("אזהרה", f"ההגדרות נשמרו, אך עדכון חי נכשל:\n{e}", parent=win)
 
-            win.destroy()
+            _close_settings()
 
         tk.Button(
             btns, text="שמור", command=_save,
@@ -602,7 +760,7 @@ class OverlayHUD:
             font=(_FONT, 10, "bold"), cursor="hand2",
         ).pack(side="right")
         tk.Button(
-            btns, text="ביטול", command=win.destroy,
+            btns, text="ביטול", command=_close_settings,
             bg=_SURFACE, fg=_CORRECTED_COLOR, relief="flat", padx=14, pady=5,
             font=(_FONT, 10), cursor="hand2",
         ).pack(side="right", padx=(0, 8))

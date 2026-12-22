@@ -49,22 +49,50 @@ def _set_app_user_model_id() -> None:
 def _run_self_check() -> int:
     """בדיקה מהירה ללא GUI — מאמתת שהאריזה (PyInstaller) מכילה את כל הנתונים והמודולים."""
     from book_catalog import BOOKS
-    from engine_bridge import get_whisper_prompt, resolve_with_engine
+    from engine_bridge import (
+        clear_all_contexts,
+        get_whisper_prompt,
+        resolve_with_engine,
+    )
+    from hotkey_capture import HotkeyCaptureSession
+    from screen_reader import parse_screen_context
 
     settings = load_settings()
     apply_settings(settings)
 
-    res = resolve_with_engine("פתח מסכת ברכות דף ב עמוד א")
+    clear_all_contexts()
+    res = resolve_with_engine("פתח מסכת ברכות דף ב עמוד א", use_screen=False)
     assert res.status == "OK" and res.command == "open" and res.payload, f"Engine failed: {res}"
     for parshan_phrase, expected_payload in (
         ("רש\"י", "רשי ברכות דף ב עמוד א"),
         ("תוספות", "תוספות ברכות דף ב עמוד א"),
         ("פתח ריטב\"א", "ריטבא ברכות דף ב עמוד א"),
     ):
-        pr = resolve_with_engine(parshan_phrase)
+        pr = resolve_with_engine(parshan_phrase, use_screen=False)
         assert pr.status == "OK" and pr.command == "open" and pr.payload == expected_payload, (
-            f"Contextual parshan failed for {parshan_phrase!r}: {pr}"
+            f"Contextual Gemara parshan failed for {parshan_phrase!r}: {pr}"
         )
+
+    res_tanakh = resolve_with_engine("פתח יהושע פרק ד", use_screen=False)
+    assert res_tanakh.status == "OK" and res_tanakh.payload == "יהושע פרק ד", f"Tanakh failed: {res_tanakh}"
+    for parshan_phrase, expected_payload in (
+        ("פתח רש\"י", "רשי יהושע פרק ד"),
+        ("מצודת דוד", "מצודת דוד יהושע פרק ד"),
+        ("רד\"ק", "רדק יהושע פרק ד"),
+    ):
+        pr = resolve_with_engine(parshan_phrase, use_screen=False)
+        assert pr.status == "OK" and pr.command == "open" and pr.payload == expected_payload, (
+            f"Contextual Tanakh parshan failed for {parshan_phrase!r}: {pr}"
+        )
+    clear_all_contexts()
+
+    # אימות קליטת מקש PTT וקורא מסך
+    cap = HotkeyCaptureSession()
+    assert cap.handle_event("down", "f9") == ("captured", "f9")
+    from engine_bridge import _get_matcher
+    assert parse_screen_context("תלמוד בבלי מסכת יבמות דף יב עמוד ב", _get_matcher()) is not None
+    assert parse_screen_context("ספר יהושע פרק ד", _get_matcher()) is not None
+
     for phrase, expected_cmd in (
         ("קדימה", "forward"),
         ("אחורה", "backward"),
@@ -72,7 +100,7 @@ def _run_self_check() -> int:
         ("סגור", "close"),
         ("מצא שלום", "find"),
     ):
-        r = resolve_with_engine(phrase)
+        r = resolve_with_engine(phrase, use_screen=False)
         assert r.status == "OK" and r.command == expected_cmd, f"Failed for {phrase!r}: {r}"
     prompt = get_whisper_prompt()
     assert prompt, "Empty whisper prompt"
@@ -80,10 +108,12 @@ def _run_self_check() -> int:
 
     # אימות ייבוא תלויות קריטיות של קול ושמע + עדכונים
     import faster_whisper  # noqa: F401
+    import hotkey_capture  # noqa: F401
     import keyboard  # noqa: F401
     import mistake_logger  # noqa: F401
     import pyperclip  # noqa: F401
     import rapidfuzz  # noqa: F401
+    import screen_reader  # noqa: F401
     import sounddevice  # noqa: F401
     import updater  # noqa: F401
     import webrtcvad  # noqa: F401

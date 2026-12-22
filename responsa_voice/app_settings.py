@@ -18,7 +18,7 @@ from typing import Optional
 
 APP_NAME = "ResponsaVoice"
 APP_DISPLAY_NAME = 'עוזר קולי לפרויקט השו"ת'
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 PROVIDER_PRESETS: dict[str, tuple[str, str]] = {
     "groq": ("https://api.groq.com/openai/v1", "qwen/qwen3-32b"),

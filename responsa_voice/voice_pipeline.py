@@ -506,6 +506,7 @@ class VoicePipeline:
         self._stop_listen_event = threading.Event()
         self._is_listening = threading.Event()
         self._last_hotkey_ts: float = 0.0
+        self._hotkey_paused = threading.Event()
         self._running = threading.Event()
         self._ready_event = threading.Event()
         self._hotkey_lock = threading.Lock()
@@ -514,6 +515,13 @@ class VoicePipeline:
 
     def set_tts_enabled(self, enabled: bool) -> None:
         self._tts_enabled = bool(enabled)
+
+    def set_hotkey_paused(self, paused: bool) -> None:
+        """משהה או מחדש זמנית את מקש ה-PTT (למשל בזמן קליטת מקש חדש בהגדרות)."""
+        if paused:
+            self._hotkey_paused.set()
+        else:
+            self._hotkey_paused.clear()
 
     def _speak(self, text: str) -> None:
         if self._tts_enabled:
@@ -597,6 +605,8 @@ class VoicePipeline:
 
     def _on_hotkey(self) -> None:
         """callback של hotkey — רק מפעיל Event-ים (thread-safe)."""
+        if self._hotkey_paused.is_set():
+            return
         now = time.monotonic()
         if now - self._last_hotkey_ts < 0.25:
             return
@@ -819,7 +829,13 @@ def build_transcript_handler(
         print(f"[DEBUG] raw whisper text: {text!r}")
         # נסה קודם את המנוע החדש (בלי גרש/גרשיים)
         try:
-            r = resolve_engine_fn(text)
+            if resolve_engine_fn is resolve_with_engine:
+                r = resolve_with_engine(
+                    text,
+                    main_hwnd=getattr(controller, "_main_hwnd", None),
+                )
+            else:
+                r = resolve_engine_fn(text)
             print(
                 f"[DEBUG] engine result: status={r.status!r} "
                 f"cmd={r.command!r} payload={r.payload!r}"
@@ -1019,6 +1035,7 @@ def main() -> int:
                     corner=user_settings.hud_corner,
                     on_close=pipeline.stop,
                     on_settings_saved=_on_settings_saved,
+                    on_capture_state=pipeline.set_hotkey_paused,
                     hotkey_hint=user_settings.ptt_hotkey,
                 )
             except Exception as e:

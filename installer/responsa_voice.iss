@@ -4,7 +4,7 @@
 #define MyAppName "Responsa Voice Assistant"
 #define MyAppHeName "עוזר קולי לפרויקט השו""ת"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.1.1"
 #endif
 #define MyAppExeName "ResponsaVoice.exe"
 
