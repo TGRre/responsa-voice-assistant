@@ -48,6 +48,11 @@ def _set_app_user_model_id() -> None:
 
 def _run_self_check() -> int:
     """בדיקה מהירה ללא GUI — מאמתת שהאריזה (PyInstaller) מכילה את כל הנתונים והמודולים."""
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     from book_catalog import BOOKS
     from engine_bridge import (
         clear_all_contexts,
